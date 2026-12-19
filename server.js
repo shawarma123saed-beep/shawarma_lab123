@@ -45,14 +45,21 @@ const dataDir = process.env.DATA_DIR
 
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
+  console.log('📁 تم إنشاء مجلد البيانات بنجاح:', dataDir);
 }
 
-// نقل بيانات الموظفين القديمة إلى الـ Volume مرة واحدة فقط، دون استبدال أي ملف موجود فيه.
+// نقل البيانات القديمة إلى الـ Volume مرة واحدة فقط، دون استبدال أي ملف موجود فيه.
 if (path.resolve(dataDir) !== path.resolve(legacyDataDir)) {
   for (const fileName of [
+    'menu.json',
+    'invoices.json',
+    'cancelled_orders.json',
     'employees.json',
     'advances.json',
     'leaves.json',
+    'ratings.json',
+    'daily_reports.json',
+    'kitchen_orders.json',
     'active_orders.json',
     'deleted_order_ids.json',
     'register_state.json'
@@ -84,11 +91,6 @@ const kitchenOrdersFile = path.join(dataDir, 'kitchen_orders.json');
 const activeOrdersFile = path.join(dataDir, 'active_orders.json'); // 🌟 ملف تخزين الطلبات النشطة لحمايتها من انقطاع الكهرباء
 const deletedIdsFile = path.join(dataDir, 'deleted_order_ids.json');
 const registerStateFile = path.join(dataDir, 'register_state.json');
-
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
-  console.log('📁 تم إنشاء مجلد البيانات بنجاح:', dataDir);
-}
 
 // ==================== 🕒 دالة التوقيت المحلي الدقيق لحظة وصوله للسيرفر ==================== //
 const getLocalDateTimeString = () => {
@@ -244,7 +246,7 @@ const normalizeOrderId = (id) => {
     return null;
   }
 
-  return String(id);
+  return String(id).trim() || null;
 };
 
 // ==================== 🟢 تهيئة الملفات (مع الحفاظ على البيانات الموجودة وعدم تصفيرها) ==================== //
@@ -353,7 +355,6 @@ const saveActiveOrders = () => {
 
 // ==================== 📦 أرشفة الفواتير للمدير (مع حماية تامة ضد تكرارها وعودتها) ==================== //
 const checkAndArchiveCompletedOrders = () => {
-  // فحص الطلبات التي انتهت كلياً ولم يتم أرشففتها من قبل
   const finishedOrders = serverActiveOrders.filter(o => {
     const status = String(o.status || '').toLowerCase();
     return ['delivered', 'completed', 'paid', 'ready'].includes(status) && !o.isArchived;
@@ -367,22 +368,23 @@ const checkAndArchiveCompletedOrders = () => {
       const orderId = normalizeOrderId(order.id ?? order.orderId);
       if (!orderId || deletedOrderIds.has(orderId)) return;
 
-      const exists = invoices.some(inv => normalizeOrderId(inv.orderId || inv.id) === orderId);
+      const exists = invoices.some(inv => normalizeOrderId(inv.orderId ?? inv.id) === orderId);
       if (!exists) {
         const exactServerTime = order.createdAt || getLocalDateTimeString();
         invoices.push({
           ...order,
+          id: orderId,
+          orderId: orderId,
           createdAt: order.createdAt || exactServerTime,
-          receivedAt: order.createdAt || exactServerTime, // تثبيت وقت السيرفر الحقيقي
+          receivedAt: order.createdAt || exactServerTime,
           archivedAt: exactServerTime,
           archiveReason: 'Archived finished order for manager record'
         });
-        order.isArchived = true; // 🛡️ تعليم الطلب بأنه أُرشف لئلا يعود مجدداً
+        order.isArchived = true;
         hasNewInvoices = true;
       }
     });
 
-    // حفظ الفواتير المؤرشفة لدى المدير وحفظ حالة أرشفة الطلبات النشطة
     if (hasNewInvoices) {
       writeJsonFile(invoicesFile, invoices);
       saveActiveOrders();
@@ -421,7 +423,6 @@ const normalizeListPayload = (payload, possibleKeys = []) => {
     return target.list;
   }
 
-  // إذا كان الكائن نفسه عنصراً واحداً صالحاً
   if (target.id !== undefined && target.id !== null) {
     return [target];
   }
@@ -462,7 +463,6 @@ const saveDataList = (filePath, incomingList, listName) => {
 
   const savedList = readJsonFile(filePath);
 
-  // تم إزالة شرط مطابقة العدد الصارم الذي كان يتسبب أحياناً باعتراض الحفظ إذا واجه اختلافاً بسيطاً
   if (!Array.isArray(savedList)) {
     throw new Error(
       `فشل استرجاع قائمة ${listName} بعد الحفظ`
@@ -542,11 +542,10 @@ const upsertKitchenOrder = (orderData) => {
 };
 
 const removeKitchenOrder = (orderId) => {
-  if (orderId === undefined || orderId === null) {
+  const normalizedId = normalizeOrderId(orderId);
+  if (!normalizedId) {
     return false;
   }
-
-  const normalizedId = String(orderId);
 
   const oldLength = kitchenOrders.length;
 
@@ -640,7 +639,6 @@ const notifyOrderReady = (orderData) => {
     status: 'ready'
   };
 
-  // 🛵 إرسال طلب الدليفري الجاهز حصرياً للسائقين عند إعلان المطبخ أنه جاهز (بث لحظي)
   if (readyPayload.isDelivery === true) {
     io.emit('driver_new_order', readyPayload);
     console.log(`🛵 تم إرسال طلب الدليفري الجاهز #${orderId} بكل تفاصيله لشاشة السائقين بنجاح`);
@@ -681,7 +679,7 @@ const notifyOrderReady = (orderData) => {
       ...readyPayload,
       status: 'ready'
     };
-    saveActiveOrders(); // 💾 حفظ التحديث المستمر
+    saveActiveOrders();
   }
 
   io.emit('order_ready_for_customer', readyPayload);
@@ -704,8 +702,6 @@ const saveAndBroadcastMenu = (newMenu) => {
       return false;
     }
 
-    // نقبل المصفوفة الفارغة عمداً، ونحافظ على ترتيب العناصر كما وصل من شاشة الإدارة.
-    // نرفض العناصر غير الصالحة حتى لا نستبدل قائمة سليمة ببيانات تالفة.
     const validMenu = newMenu.every(
       (item) => item && typeof item === 'object' && !Array.isArray(item)
     );
@@ -723,7 +719,6 @@ const saveAndBroadcastMenu = (newMenu) => {
       return false;
     }
 
-    // نقرأ الملف بعد الكتابة، حتى يكون البث مطابقاً لما تم تخزينه فعلياً.
     const persistedMenu = getMenuData();
 
     console.log(
@@ -733,7 +728,6 @@ const saveAndBroadcastMenu = (newMenu) => {
       menuFile
     );
 
-    // الحفاظ على أسماء الأحداث الحالية حتى لا تتأثر التطبيقات الأخرى.
     io.emit('admin_menu_updated', persistedMenu);
     io.emit('initial_menu_data', persistedMenu);
     io.emit('menu_data', persistedMenu);
@@ -815,8 +809,6 @@ app.post('/api/menu', (req, res) => {
   try {
     const body = req.body;
 
-    // شاشة الإدارة ترسل القائمة كاملة. لا ندمجها مع القائمة القديمة
-    // لأن الدمج يعيد الأصناف المحذوفة ويفسد الترتيب.
     if (!Array.isArray(body)) {
       return res.status(400).json({
         success: false,
@@ -893,7 +885,6 @@ io.on('connection', (socket) => {
     console.log(`📦 تم إرسال سجل طلبات اليوم بالكامل للكاشير (${serverActiveOrders.length} طلب).`);
   });
 
-  // 🛵 جلب طلبات الدليفري الجاهزة فقط للسائق عند الاتصال
   socket.on('get_driver_orders', () => {
     const readyDeliveryOrders = serverActiveOrders.filter(
       order => order.isDelivery === true && String(order.status || '').toLowerCase() === 'ready'
@@ -902,7 +893,6 @@ io.on('connection', (socket) => {
     console.log(`🛵 تم إرسال ${readyDeliveryOrders.length} طلب دليفري جاهز للسائق`);
   });
 
-  // 🛑 حماية طلبات الكاشير: لا يتم تفريغ الطلبات إلا عند إغلاق الصندوق وإرسال التقرير اليومي فقط
   socket.on('clear_server_active_orders', () => {
     console.log('🛡️ تم منع تفريغ طلبات الكاشير - الطلبات محمية ولا تُحذف إلا عند إغلاق الصندوق وإرسال التقرير اليومي');
     socket.emit('initial_orders', serverActiveOrders);
@@ -936,13 +926,11 @@ io.on('connection', (socket) => {
     socket.emit('menu_data', menu);
   });
 
-  // 🛑 الحذف النهائي الفوري للفواتير المسجلة وتحديث حالة الأرشفة لمنع عودتها
   socket.on('clear_printed_invoices', () => {
     const saved = writeJsonFile(invoicesFile, []);
 
     if (!saved) return;
 
-    // تعليم الطلبات النشطة الحالية كأنها أُرشفت بالفعل لمنع تكرار عودتها
     serverActiveOrders.forEach(o => o.isArchived = true);
     saveActiveOrders();
 
@@ -952,7 +940,6 @@ io.on('connection', (socket) => {
     console.log('🗑️ تم تصدير الفواتير المسجلة وحذفها نهائياً من السيرفر والملف بناءً على طلب المدير');
   });
 
-  // 🛑 الحذف النهائي الفوري للطلبات/الفواتير الملغاة عند ضغطة التصدير/التفريغ من لوحة المدير
   socket.on('clear_cancelled_orders', () => {
     const saved = writeJsonFile(cancelledFile, []);
 
@@ -963,7 +950,6 @@ io.on('connection', (socket) => {
     console.log('🗑️ تم تفريغ وحذف الطلبات الملغاة نهائياً من السيرفر والملف بناءً على طلب المدير');
   });
 
-  // 🛑 الحذف النهائي الفوري للتقييمات من السيرفر والملف والمجلدات تماماً
   socket.on('clear_ratings', () => {
     const saved = writeJsonFile(ratingsFile, []);
 
@@ -972,14 +958,12 @@ io.on('connection', (socket) => {
       return;
     }
 
-    // بث القائمة الفارغة لكافة لوحات المديرين المتصلة لتتحدث الشاشات فوراً
     io.emit('initial_ratings_data', []);
     io.emit('admin_ratings_cleared', []);
 
     console.log('⭐🗑️ تم تفريغ وحذف تقييمات العملاء نهائياً من السيرفر وملف ratings.json بناءً على طلب المدير');
   });
 
-  // 🛑 حذف تقرير إغلاق الصندوق نهائياً من السيرفر والملف
   socket.on('delete_daily_report', (reportDate) => {
     let reports = readJsonFile(reportsFile);
     
@@ -991,12 +975,10 @@ io.on('connection', (socket) => {
       return;
     }
 
-    // بث القائمة المحدثة لكافة لوحات المديرين المتصلة
     io.emit('initial_reports_data', reports);
     console.log(`📊🗑️ تم حذف تقرير الإغلاق بتاريخ (${reportDate}) نهائياً من السيرفر والملف بنجاح`);
   });
 
-  // 🌟 الحدث الرئيسي لحفظ الترتيب والوجبات والأسعار تماماً كما يرسلها المدير
   socket.on('admin_update_menu', (newMenuData, acknowledgement) => {
     if (Array.isArray(newMenuData)) {
       const success = saveAndBroadcastMenu(newMenuData);
@@ -1244,7 +1226,6 @@ io.on('connection', (socket) => {
       return;
     }
 
-    // 🛡️ منع تكرار معالجة نفس طلب الإرسال السريع خلال 3 ثوانٍ
     const eventKey = `send_order_${orderId}`;
     if (recentProcessedEvents.has(eventKey)) {
       if (typeof callback === 'function') {
@@ -1255,7 +1236,6 @@ io.on('connection', (socket) => {
     recentProcessedEvents.add(eventKey);
     setTimeout(() => recentProcessedEvents.delete(eventKey), 3000);
 
-// تحديد نوع النطاق بناءً على مصدر الطلب أو خصائصه
     let source = orderData.orderSource || 'cashier';
     if (orderData.isDelivery === true) {
       source = 'delivery';
@@ -1263,16 +1243,11 @@ io.on('connection', (socket) => {
       source = 'customer';
     }
 
-    // استخدام رقم الفاتورة القادم محلياً من الجهاز إن وُجد، وإلا التوليد التلقائي كخيار احتياطي
     const incomingInvoiceNumber = orderData.invoiceNumber ?? orderData.orderNumber;
     const hasLocalNumber = incomingInvoiceNumber !== undefined && incomingInvoiceNumber !== null && String(incomingInvoiceNumber).trim() !== '';
-    // نعتمد رقم الفاتورة المحلي القادم من التطبيق فقط؛ لا يوجد عداد فواتير على السيرفر.
     const serialInvoiceNumber = hasLocalNumber ? incomingInvoiceNumber : orderId;
-    // توقيت السيرفر المحلي اللحظي
     const exactServerTime = getLocalDateTimeString();
     const nowTs = Date.now();
-
-    // 🛡️ التعديل الوحيد المطلوب: جعل جميع الطلبات تبدأ بحالة معلق (pending)
     const initialStatus = 'pending';
 
     const normalizedOrder = {
@@ -1281,7 +1256,7 @@ io.on('connection', (socket) => {
       orderId: orderId,
       invoiceNumber: serialInvoiceNumber,
       orderNumber: serialInvoiceNumber,
-      createdAt: exactServerTime, // تثبيت وقت وصول الطلب للسيرفر بدقة
+      createdAt: exactServerTime,
       createdAtTimestamp: nowTs,
       status: initialStatus, 
       fromCustomerApp: source === 'customer', 
@@ -1292,8 +1267,6 @@ io.on('connection', (socket) => {
       (o) => getKitchenOrderId(o) === orderId
     );
 
-    // الطلب الموجود مسبقاً لا يُنشأ ولا يُبث مرة ثانية، سواء كان نشطاً أو نهائياً.
-    // هذا يمنع إعادة الطلب للكاشير عند وصول إعادة إرسال/حزمة متأخرة من أي تطبيق.
     if (existingIndex !== -1) {
       const existingOrder = serverActiveOrders[existingIndex];
       const existingStatus = String(existingOrder.status || '').toLowerCase();
@@ -1310,26 +1283,14 @@ io.on('connection', (socket) => {
       return;
     }
 
-    if (existingIndex === -1) {
-      serverActiveOrders.push(normalizedOrder);
-    } else {
-      serverActiveOrders[existingIndex] = {
-        ...serverActiveOrders[existingIndex],
-        ...normalizedOrder
-      };
-    }
-
-    // 💾 الحفظ الفوري والدائم في ملف القرص لحمايتها من انقطاع التيار الكهربائي
+    serverActiveOrders.push(normalizedOrder);
     saveActiveOrders();
 
-    // 🛑 تنبيه لوجستي: ممنوع إرسال الطلب للمطبخ هنا نهائياً، سيتم إرساله فقط عبر حدث 'send_to_kitchen' عند ضغطة الكاشير
     console.log(`⏳ [طلب معلق] تم استلام طلب (${source}) #${orderId} بحالة معلق ولن يدخل المطبخ إلا بموافقة الكاشير.`);
 
-    // بث الطلب للكاشير فقط في قسم "طلبات جديدة"
     io.emit('new_order', normalizedOrder);
     socket.broadcast.emit('new_order_to_cashier', normalizedOrder);
 
-    // 📤 إرسال الرقم التسلسلي الحقيقي مباشرة عبر الـ Callback
     if (typeof callback === 'function') {
       callback({
         success: true,
@@ -1358,7 +1319,7 @@ io.on('connection', (socket) => {
         id: orderId,
         orderId: orderId
       };
-      saveActiveOrders(); // 💾 حفظ التعديل فوراً
+      saveActiveOrders();
     }
 
     socket.broadcast.emit('order_updated_broadcast', updatedOrder);
@@ -1370,7 +1331,6 @@ io.on('connection', (socket) => {
     const orderId = normalizeOrderId(data.orderId ?? data.id);
     if (!orderId) return;
 
-    // 🛑 حذف الطلب من المطبخ فقط عند الانتهاء، بينما يبقى في الكاشير محمياً حتى إغلاق الصندوق
     removeKitchenOrder(orderId);
 
     io.emit('order_removed_broadcast', { orderId: orderId });
@@ -1434,7 +1394,6 @@ io.on('connection', (socket) => {
 
     if (!orderId || deletedOrderIds.has(orderId)) return;
 
-    // 🛡️ منع تكرار معالجة نفس حالة الطلب السريعة
     const eventKey = `status_${orderId}_${status}`;
     if (recentProcessedEvents.has(eventKey)) return;
     recentProcessedEvents.add(eventKey);
@@ -1460,7 +1419,7 @@ io.on('connection', (socket) => {
         status: status,
         ...(status === 'delivered' ? { isArchived: true } : {})
       };
-      saveActiveOrders(); // 💾 حفظ تغيير الحالة في القرص الدائم فوراً
+      saveActiveOrders();
     }
 
     const normalizedStatusData = {
@@ -1499,7 +1458,6 @@ io.on('connection', (socket) => {
       }
     }
 
-    // 🔍 فحص أرشفة الفواتير للمدير دون حذف أي طلب من الكاشير
     checkAndArchiveCompletedOrders();
   });
 
@@ -1515,7 +1473,6 @@ io.on('connection', (socket) => {
 
     if (!orderId || deletedOrderIds.has(orderId)) return;
 
-    // 🛡️ منع تكرار معالجة التسليم الفوري
     const eventKey = `delivered_${orderId}`;
     if (recentProcessedEvents.has(eventKey)) return;
     recentProcessedEvents.add(eventKey);
@@ -1541,14 +1498,13 @@ io.on('connection', (socket) => {
       serverActiveOrders[orderIndex] = {
         ...serverActiveOrders[orderIndex],
         status: 'delivered',
-        isArchived: true // 🛡️ قفل الطلب نهائياً لعدم عودته
+        isArchived: true
       };
       saveActiveOrders();
     }
 
     removeKitchenOrder(orderId);
 
-    // مزامنة الحالة النهائية مع كل التطبيقات، ثم إرسال إشعار التسليم.
     io.emit('order_status_updated', {
       ...data,
       id: orderId,
@@ -1556,7 +1512,6 @@ io.on('connection', (socket) => {
       status: 'delivered'
     });
 
-    // بث رسالة الإغلاق مرة واحدة لجميع الشاشات لكي يختفي الطلب تماماً من الواجهات النشطة
     io.emit('order_delivered_notification', {
       ...data,
       orderId,
@@ -1600,7 +1555,6 @@ io.on('connection', (socket) => {
 
     if (deletedOrderIds.has(orderId)) return;
 
-    // 🛡️ منع تكرار إرسال نفس الطلب للمطبخ سريعاً
     const eventKey = `kitchen_${orderId}`;
     if (recentProcessedEvents.has(eventKey)) return;
     recentProcessedEvents.add(eventKey);
@@ -1610,7 +1564,7 @@ io.on('connection', (socket) => {
       ...orderData,
       id: orderId,
       orderId: orderId,
-      status: 'confirmed', // 👈 تثبيت الحالة كـ مؤكد ليظهر مباشرة في قسم الطلبات المؤكدة عند الكاشير
+      status: 'confirmed',
       fromCustomerApp: orderData.fromCustomerApp === true,
     };
 
@@ -1619,6 +1573,10 @@ io.on('connection', (socket) => {
     );
 
     if (activeIndex !== -1) {
+      const prevStatus = String(serverActiveOrders[activeIndex].status || '').toLowerCase();
+      if (['delivered', 'cancelled', 'completed'].includes(prevStatus)) {
+        return;
+      }
       serverActiveOrders[activeIndex] = {
         ...serverActiveOrders[activeIndex],
         ...normalizedOrder,
@@ -1638,7 +1596,7 @@ io.on('connection', (socket) => {
     }
 
     io.emit('new_kitchen_order', normalizedOrder);
-    io.emit('order_status_updated', normalizedOrder); // 👈 تحديث حالة الطلب لحظياً لتنتقل إلى المؤكدة
+    io.emit('order_status_updated', normalizedOrder);
 
     console.log(
       `👨‍🍳 [تأكيد الكاشير] تم تأكيد الطلب #${orderId} وإرساله للمطبخ وانتقاله للطلبات المؤكدة بنجاح.`
@@ -1707,7 +1665,7 @@ io.on('connection', (socket) => {
         ...serverActiveOrders[activeIndex],
         ...normalizedOrder
       };
-      saveActiveOrders(); // 💾 حفظ حالة المطبخ الدائمة
+      saveActiveOrders();
     }
 
     io.emit('kitchen_order_updated', normalizedOrder);
@@ -1736,7 +1694,6 @@ io.on('connection', (socket) => {
       }
     }
 
-    // 🔍 فحص الأرشفة عند تحديث حالة المطبخ
     checkAndArchiveCompletedOrders();
   });
 
@@ -1748,20 +1705,22 @@ io.on('connection', (socket) => {
       return;
     }
 
+    const rawId = invoiceData.orderId ?? invoiceData.id;
+    const normOrderId = normalizeOrderId(rawId);
+    if (!normOrderId || deletedOrderIds.has(normOrderId)) return;
+
     let invoices = readJsonFile(invoicesFile);
 
-    const orderId = invoiceData.orderId || invoiceData.id;
-    const normOrderId = normalizeOrderId(orderId);
-    if (normOrderId && deletedOrderIds.has(normOrderId)) return;
-
     const exists = invoices.some(
-      (inv) => (inv.orderId || inv.id) === orderId
+      (inv) => normalizeOrderId(inv.orderId ?? inv.id) === normOrderId
     );
 
     if (!exists) {
 
       invoices.push({
         ...invoiceData,
+        id: normOrderId,
+        orderId: normOrderId,
         createdAt: invoiceData.createdAt || getLocalDateTimeString()
       });
 
@@ -1771,13 +1730,19 @@ io.on('connection', (socket) => {
         console.error('❌ فشل حفظ الفاتورة');
         return;
       }
+
+      io.emit('update_admin_invoices', invoices);
     }
 
-    io.emit('admin_new_invoice_saved', invoiceData);
+    io.emit('admin_new_invoice_saved', {
+      ...invoiceData,
+      id: normOrderId,
+      orderId: normOrderId
+    });
 
     console.log(
       '📄 تم حفظ الفاتورة للطلب:',
-      orderId
+      normOrderId
     );
   });
 
@@ -1824,14 +1789,18 @@ io.on('connection', (socket) => {
 
     setRegisterCloseTimestamp(Date.now());
 
-    // 🧹 التطهير الجذري الكامل للذاكرة وملف القرص الدائم للطلبات حصراً عند إغلاق الصندوق نهاية اليوم المالي
+    Object.keys(kitchenTimers).forEach((id) => {
+      clearTimeout(kitchenTimers[id]);
+      delete kitchenTimers[id];
+    });
+    readyNotifiedOrders.clear();
+
     serverActiveOrders = [];
     saveActiveOrders();
 
     kitchenOrders = [];
     saveKitchenOrders(); 
 
-    // إبقاء إشعار تفريغ الشاشات لكافة الأجهزة لبداية يوم جديد نظيف
     io.emit('initial_orders', []);
     io.emit('initial_kitchen_orders', []);
     io.emit('admin_daily_report_received', reportData);
@@ -1890,16 +1859,15 @@ io.on('connection', (socket) => {
     let invoices = readJsonFile(invoicesFile);
 
     invoices = invoices.filter(
-      (inv) => normalizeOrderId(inv.orderId || inv.id) !== orderId
+      (inv) => normalizeOrderId(inv.orderId ?? inv.id) !== orderId
     );
 
     writeJsonFile(invoicesFile, invoices);
 
     let cancelledOrders = readJsonFile(cancelledFile);
 
-    // 🛡️ التحقق مما إذا كان الطلب الملغى موجوداً مسبقاً لمنع التكرار
     const exists = cancelledOrders.some(
-      (ord) => normalizeOrderId(ord.orderId || ord.id) === orderId
+      (ord) => normalizeOrderId(ord.orderId ?? ord.id) === orderId
     );
 
     if (!exists) {
@@ -1907,7 +1875,6 @@ io.on('connection', (socket) => {
       writeJsonFile(cancelledFile, cancelledOrders);
     }
 
-    // 🛑 حذف الطلب حصراً عند طلب الإلغاء الصريح من الكاشير وحفظ التغيير الدائم
     serverActiveOrders = serverActiveOrders.filter(
       (o) => getKitchenOrderId(o) !== orderId
     );
