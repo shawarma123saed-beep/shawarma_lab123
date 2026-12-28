@@ -353,6 +353,50 @@ const saveActiveOrders = () => {
   writeJsonFile(activeOrdersFile, serverActiveOrders);
 };
 
+// ==================== 📦 حفظ/تحديث فاتورة واحدة في invoices.json ==================== //
+const upsertInvoiceRecord = (invoiceData, { overwriteExisting = true } = {}) => {
+  if (!invoiceData || typeof invoiceData !== 'object') {
+    return { saved: false, invoices: readJsonFile(invoicesFile), changed: false };
+  }
+
+  const normOrderId = normalizeOrderId(invoiceData.orderId ?? invoiceData.id);
+  if (!normOrderId || deletedOrderIds.has(normOrderId)) {
+    return { saved: false, invoices: readJsonFile(invoicesFile), changed: false };
+  }
+
+  let invoices = readJsonFile(invoicesFile);
+  const nowStr = getLocalDateTimeString();
+  const existingIndex = invoices.findIndex(
+    (inv) => normalizeOrderId(inv.orderId ?? inv.id) === normOrderId
+  );
+
+  if (existingIndex === -1) {
+    invoices.push({
+      ...invoiceData,
+      id: normOrderId,
+      orderId: normOrderId,
+      createdAt: invoiceData.createdAt || nowStr,
+      receivedAt: invoiceData.receivedAt || nowStr
+    });
+  } else if (overwriteExisting) {
+    const prev = invoices[existingIndex];
+    invoices[existingIndex] = {
+      ...prev,
+      ...invoiceData,
+      id: normOrderId,
+      orderId: normOrderId,
+      createdAt: prev.createdAt || invoiceData.createdAt || nowStr,
+      receivedAt: prev.receivedAt || invoiceData.receivedAt || nowStr,
+      updatedAt: nowStr
+    };
+  } else {
+    return { saved: true, invoices, changed: false };
+  }
+
+  const ok = writeJsonFile(invoicesFile, invoices);
+  return { saved: ok, invoices, changed: ok };
+};
+
 // ==================== 📦 أرشفة الفواتير للمدير (مع حماية تامة ضد تكرارها وعودتها) ==================== //
 const checkAndArchiveCompletedOrders = () => {
   const finishedOrders = serverActiveOrders.filter(o => {
@@ -644,9 +688,9 @@ const notifyOrderReady = (orderData) => {
     console.log(`🛵 تم إرسال طلب الدليفري الجاهز #${orderId} بكل تفاصيله لشاشة السائقين بنجاح`);
   }
 
-  const isFromCashier = 
-    readyPayload.fromCustomerApp !== true && 
-    (readyPayload.fromCashier === true || 
+  const isFromCashier =
+    readyPayload.fromCustomerApp !== true &&
+    (readyPayload.fromCashier === true ||
     readyPayload.isCashierOrder === true ||
     readyPayload.isDirectOrder === true ||
     readyPayload.orderType === 'direct' ||
@@ -870,6 +914,21 @@ io.on('connection', (socket) => {
 
   socket.emit('initial_kitchen_orders', kitchenOrders);
 
+  // ==================== 🔄 طلب مزامنة الفواتير والتقارير ==================== //
+
+  socket.on('get_invoices', () => {
+    const invoices = readJsonFile(invoicesFile);
+    socket.emit('initial_invoices', invoices);
+    socket.emit('update_admin_invoices', invoices);
+  });
+
+  socket.on('request_admin_refresh_data', () => {
+    socket.emit('initial_invoices', readJsonFile(invoicesFile));
+    socket.emit('initial_cancelled_orders', readJsonFile(cancelledFile));
+    socket.emit('initial_ratings_data', readJsonFile(ratingsFile));
+    socket.emit('initial_reports_data', readJsonFile(reportsFile));
+  });
+
   // ==================== 📦 طلبات الكاشير ==================== //
 
   socket.on('get_active_orders', () => {
@@ -966,9 +1025,9 @@ io.on('connection', (socket) => {
 
   socket.on('delete_daily_report', (reportDate) => {
     let reports = readJsonFile(reportsFile);
-    
+
     reports = reports.filter(rep => rep['date']?.toString() !== reportDate?.toString());
-    
+
     const saved = writeJsonFile(reportsFile, reports);
     if (!saved) {
       console.error('❌ فشل حذف التقرير من السيرفر');
@@ -1088,7 +1147,7 @@ io.on('connection', (socket) => {
         });
       }
 
-    } catch (e)  {
+    } catch (e) {
       console.error('❌ فشل حفظ الموظفين:', e.message);
 
       if (typeof callback === 'function') {
@@ -1258,8 +1317,8 @@ io.on('connection', (socket) => {
       orderNumber: serialInvoiceNumber,
       createdAt: exactServerTime,
       createdAtTimestamp: nowTs,
-      status: initialStatus, 
-      fromCustomerApp: source === 'customer', 
+      status: initialStatus,
+      fromCustomerApp: source === 'customer',
       fromCashier: false
     };
 
@@ -1357,7 +1416,7 @@ io.on('connection', (socket) => {
     const orderId = normalizeOrderId(data.orderId ?? data.id);
     if (!orderId) return;
 
-    socket.broadcast.emit('driver_order_accepted', { 
+    socket.broadcast.emit('driver_order_accepted', {
       orderId: orderId,
       driverSocketId: data.driverSocketId || socket.id
     });
@@ -1697,7 +1756,7 @@ io.on('connection', (socket) => {
     checkAndArchiveCompletedOrders();
   });
 
-  // ==================== 📄 حفظ الفواتير ==================== //
+  // ==================== 📄 حفظ وتحديث الفواتير ==================== //
 
   socket.on('save_printed_invoice', (invoiceData) => {
 
@@ -1709,31 +1768,16 @@ io.on('connection', (socket) => {
     const normOrderId = normalizeOrderId(rawId);
     if (!normOrderId || deletedOrderIds.has(normOrderId)) return;
 
-    let invoices = readJsonFile(invoicesFile);
+    const { saved, invoices } = upsertInvoiceRecord(invoiceData, {
+      overwriteExisting: true
+    });
 
-    const exists = invoices.some(
-      (inv) => normalizeOrderId(inv.orderId ?? inv.id) === normOrderId
-    );
-
-    if (!exists) {
-
-      invoices.push({
-        ...invoiceData,
-        id: normOrderId,
-        orderId: normOrderId,
-        createdAt: invoiceData.createdAt || getLocalDateTimeString()
-      });
-
-      const saved = writeJsonFile(invoicesFile, invoices);
-
-      if (!saved) {
-        console.error('❌ فشل حفظ الفاتورة');
-        return;
-      }
-
-      io.emit('update_admin_invoices', invoices);
+    if (!saved) {
+      console.error('❌ فشل حفظ أو تحديث الفاتورة:', normOrderId);
+      return;
     }
 
+    io.emit('update_admin_invoices', invoices);
     io.emit('admin_new_invoice_saved', {
       ...invoiceData,
       id: normOrderId,
@@ -1741,7 +1785,7 @@ io.on('connection', (socket) => {
     });
 
     console.log(
-      '📄 تم حفظ الفاتورة للطلب:',
+      '📄 تم حفظ/تحديث الفاتورة للطلب:',
       normOrderId
     );
   });
@@ -1773,6 +1817,17 @@ io.on('connection', (socket) => {
 
     if (!reportData || typeof reportData !== 'object') return;
 
+    let invoicesUpdated = false;
+    if (Array.isArray(reportData.confirmedInvoices)) {
+      for (const inv of reportData.confirmedInvoices) {
+        const res = upsertInvoiceRecord(inv, { overwriteExisting: true });
+        if (res.changed) invoicesUpdated = true;
+      }
+    }
+    if (invoicesUpdated) {
+      io.emit('update_admin_invoices', readJsonFile(invoicesFile));
+    }
+
     let reports = readJsonFile(reportsFile);
 
     reports.push({
@@ -1799,7 +1854,7 @@ io.on('connection', (socket) => {
     saveActiveOrders();
 
     kitchenOrders = [];
-    saveKitchenOrders(); 
+    saveKitchenOrders();
 
     io.emit('initial_orders', []);
     io.emit('initial_kitchen_orders', []);
