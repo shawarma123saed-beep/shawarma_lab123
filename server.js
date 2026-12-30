@@ -744,33 +744,28 @@ const notifyOrderReady = (orderData) => {
 
 // ==================== 🍽️ قائمة الطعام (تعديل جذري لضمان ثبات الترتيب والأسعار) ==================== //
 
-const getMenuData = () => readJsonFile(menuFile);
+let menuCache = null;
+let menuSaveTimer = null;
+let pendingMenuSnapshot = null;
 
-const saveAndBroadcastMenu = (newMenu) => {
+const getMenuData = () => {
+  if (Array.isArray(menuCache)) {
+    return menuCache;
+  }
+  menuCache = readJsonFile(menuFile);
+  return menuCache;
+};
+
+const flushMenuToDiskAndBroadcast = (snapshot) => {
   try {
-    if (!Array.isArray(newMenu)) {
-      console.error('❌ رفض حفظ المنيو: البيانات ليست مصفوفة');
-      return false;
-    }
-
-    const validMenu = newMenu.every(
-      (item) => item && typeof item === 'object' && !Array.isArray(item)
-    );
-
-    if (!validMenu) {
-      console.error('❌ رفض حفظ المنيو: يوجد عنصر غير صالح داخل القائمة');
-      return false;
-    }
-
-    const menuSnapshot = JSON.parse(JSON.stringify(newMenu));
-    const saved = writeJsonFile(menuFile, menuSnapshot);
-
+    const saved = writeJsonFile(menuFile, snapshot);
     if (!saved) {
       console.error('❌ فشل حفظ قائمة الطعام على القرص');
       return false;
     }
 
-    const persistedMenu = getMenuData();
+    const persistedMenu = readJsonFile(menuFile);
+    menuCache = persistedMenu;
 
     console.log(
       '💾 تم حفظ قائمة الطعام والترتيب والأسعار بنجاح. العدد:',
@@ -788,6 +783,86 @@ const saveAndBroadcastMenu = (newMenu) => {
     console.error('خطأ في حفظ قائمة الطعام:', e);
     return false;
   }
+};
+
+const saveAndBroadcastMenu = (newMenu, { immediate = false } = {}) => {
+  try {
+    if (!Array.isArray(newMenu)) {
+      console.error('❌ رفض حفظ المنيو: البيانات ليست مصفوفة');
+      return false;
+    }
+
+    const validMenu = newMenu.every(
+      (item) => item && typeof item === 'object' && !Array.isArray(item)
+    );
+
+    if (!validMenu) {
+      console.error('❌ رفض حفظ المنيو: يوجد عنصر غير صالح داخل القائمة');
+      return false;
+    }
+
+    const menuSnapshot = JSON.parse(JSON.stringify(newMenu));
+    menuCache = menuSnapshot;
+    pendingMenuSnapshot = menuSnapshot;
+
+    if (immediate) {
+      if (menuSaveTimer) {
+        clearTimeout(menuSaveTimer);
+        menuSaveTimer = null;
+      }
+      const snapshotToFlush = pendingMenuSnapshot;
+      pendingMenuSnapshot = null;
+      return flushMenuToDiskAndBroadcast(snapshotToFlush);
+    }
+
+    if (menuSaveTimer) {
+      clearTimeout(menuSaveTimer);
+    }
+    menuSaveTimer = setTimeout(() => {
+      menuSaveTimer = null;
+      if (pendingMenuSnapshot) {
+        const snapshotToFlush = pendingMenuSnapshot;
+        pendingMenuSnapshot = null;
+        flushMenuToDiskAndBroadcast(snapshotToFlush);
+      }
+    }, 350);
+
+    io.emit('admin_menu_updated', menuSnapshot);
+    io.emit('menu_data', menuSnapshot);
+    return true;
+  } catch (e) {
+    console.error('خطأ في حفظ قائمة الطعام:', e);
+    return false;
+  }
+};
+
+const upsertMenuItem = (itemData) => {
+  if (!itemData || typeof itemData !== 'object' || Array.isArray(itemData)) {
+    return null;
+  }
+
+  const currentMenu = [...getMenuData()];
+  const normalizedItem = { ...itemData };
+  if (!normalizedItem.id) {
+    normalizedItem.id = Date.now().toString() + Math.floor(Math.random() * 1000);
+  }
+
+  const index = currentMenu.findIndex(
+    (i) => i && i.id != null && i.id.toString() === normalizedItem.id.toString()
+  );
+
+  let savedItem;
+  if (index !== -1) {
+    savedItem = { ...currentMenu[index], ...normalizedItem };
+    currentMenu[index] = savedItem;
+  } else {
+    savedItem = normalizedItem;
+    currentMenu.push(savedItem);
+  }
+
+  saveAndBroadcastMenu(currentMenu);
+  io.emit('menu_item_updated', savedItem);
+  return savedItem;
 };
 
 // ==================== 🛠️ REST API ==================== //
@@ -867,7 +942,7 @@ app.post('/api/menu', (req, res) => {
       });
     }
 
-    const saved = saveAndBroadcastMenu(body);
+    const saved = saveAndBroadcastMenu(body, { immediate: true });
     if (!saved) {
       return res.status(500).json({
         success: false,
@@ -886,6 +961,30 @@ app.post('/api/menu', (req, res) => {
     return res.status(500).json({
       success: false,
       error: 'فشل في تحديث قائمة الطعام'
+    });
+  }
+});
+
+app.post('/api/menu/item', (req, res) => {
+  try {
+    const savedItem = upsertMenuItem(req.body);
+    if (!savedItem) {
+      return res.status(400).json({
+        success: false,
+        error: 'يجب إرسال بيانات وجبة واحدة صالحة'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      item: savedItem,
+      count: getMenuData().length
+    });
+  } catch (e) {
+    console.error('❌ خطأ POST /api/menu/item:', e);
+    return res.status(500).json({
+      success: false,
+      error: 'فشل في حفظ الوجبة على السيرفر'
     });
   }
 });
@@ -1047,7 +1146,7 @@ io.on('connection', (socket) => {
 
   socket.on('admin_update_menu', (newMenuData, acknowledgement) => {
     if (Array.isArray(newMenuData)) {
-      const success = saveAndBroadcastMenu(newMenuData);
+      const success = saveAndBroadcastMenu(newMenuData, { immediate: true });
       if (typeof acknowledgement === 'function') {
         acknowledgement({
           success,
@@ -1055,7 +1154,7 @@ io.on('connection', (socket) => {
         });
       }
     } else if (newMenuData && typeof newMenuData === 'object') {
-      let currentMenu = getMenuData();
+      let currentMenu = [...getMenuData()];
 
       let itemsToProcess = [];
       if (Array.isArray(newMenuData.menu)) {
@@ -1087,7 +1186,7 @@ io.on('connection', (socket) => {
         }
       });
 
-      const success = saveAndBroadcastMenu(currentMenu);
+      const success = saveAndBroadcastMenu(currentMenu, { immediate: true });
       if (typeof acknowledgement === 'function') {
         acknowledgement({
           success,
@@ -1097,29 +1196,13 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('update_menu_item', (itemData) => {
-    let currentMenu = getMenuData();
-
-    if (itemData) {
-      if (!itemData.id) {
-        itemData.id = Date.now().toString() + Math.floor(Math.random() * 1000);
-      }
-
-      const index = currentMenu.findIndex(
-        (i) => i.id != null &&
-          i.id.toString() === itemData.id.toString()
-      );
-
-      if (index !== -1) {
-        currentMenu[index] = {
-          ...currentMenu[index],
-          ...itemData
-        };
-      } else {
-        currentMenu.push(itemData);
-      }
-
-      saveAndBroadcastMenu(currentMenu);
+  socket.on('update_menu_item', (itemData, acknowledgement) => {
+    const savedItem = upsertMenuItem(itemData);
+    if (typeof acknowledgement === 'function') {
+      acknowledgement({
+        success: Boolean(savedItem),
+        item: savedItem
+      });
     }
   });
 
