@@ -109,7 +109,7 @@ const getLocalDateTimeString = () => {
 let currentExchangeRate = 15000.0;
 
 const fetchExchangeRateFromServer = () => {
-  https.get('https://liranews.info/api/public/v1/price/usdsypd', {
+  const req = https.get('https://liranews.info/api/public/v1/price/usdsypd', {
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       'Accept': 'application/json, text/plain, */*'
@@ -155,7 +155,14 @@ const fetchExchangeRateFromServer = () => {
         console.error('⚠️ خطأ في تحليل سعر الصرف:', e.message);
       }
     });
-  }).on('error', (err) => {
+  });
+
+  req.setTimeout(10000, () => {
+    req.destroy();
+    console.warn('⚠️ انتهت مهلة جلب سعر الصرف، الاحتفاظ بالسعر الحالي:', currentExchangeRate);
+  });
+
+  req.on('error', (err) => {
     console.error(
       '⚠️ تعذر جلب سعر الصرف، الاحتفاظ بالسعر الحالي:',
       currentExchangeRate
@@ -195,7 +202,7 @@ const readJsonFile = (filePath) => {
 };
 
 const writeJsonFile = (filePath, data) => {
-  const tempFile = `${filePath}.tmp`;
+  const tempFile = `${filePath}.${process.pid}.${Date.now()}.tmp`;
 
   try {
     if (data === undefined) {
@@ -401,7 +408,7 @@ const upsertInvoiceRecord = (invoiceData, { overwriteExisting = true } = {}) => 
 const checkAndArchiveCompletedOrders = () => {
   const finishedOrders = serverActiveOrders.filter(o => {
     const status = String(o.status || '').toLowerCase();
-    return ['delivered', 'completed', 'paid', 'ready'].includes(status) && !o.isArchived;
+    return ['delivered', 'completed', 'paid'].includes(status) && !o.isArchived;
   });
 
   if (finishedOrders.length > 0) {
@@ -1080,7 +1087,13 @@ io.on('connection', (socket) => {
         }
       });
 
-      saveAndBroadcastMenu(currentMenu);
+      const success = saveAndBroadcastMenu(currentMenu);
+      if (typeof acknowledgement === 'function') {
+        acknowledgement({
+          success,
+          menu: success ? getMenuData() : undefined
+        });
+      }
     }
   });
 
@@ -1952,10 +1965,7 @@ io.on('connection', (socket) => {
 
     io.emit('admin_order_cancelled', normalizedCancelPayload);
 
-    io.emit('update_admin_invoices', {
-      orderId: orderId,
-      status: 'DELETED_AND_CANCELLED'
-    });
+    io.emit('update_admin_invoices', invoices);
 
     io.emit('order_cancelled_by_cashier', normalizedCancelPayload);
 
