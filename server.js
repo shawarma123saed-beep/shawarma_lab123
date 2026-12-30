@@ -653,6 +653,42 @@ const loadKitchenOrders = () => {
 
 loadKitchenOrders();
 
+// ==================== 🛠️ استرجاع لمرة واحدة للطلبات المفقودة ==================== //
+const recoverMissingActiveOrdersOnce = () => {
+  const markerFile = path.join(dataDir, '.orders_recovered_v1');
+  if (fs.existsSync(markerFile)) return;
+
+  try {
+    const backupFile = path.join(dataDir, `active_orders.bak_${Date.now()}.json`);
+    if (fs.existsSync(activeOrdersFile)) {
+      fs.copyFileSync(activeOrdersFile, backupFile);
+    }
+
+    const invoices = readJsonFile(invoicesFile);
+    const rawKitchen = readJsonFile(kitchenOrdersFile);
+    const map = new Map();
+
+    for (const o of [...invoices, ...rawKitchen, ...kitchenOrders, ...serverActiveOrders]) {
+      const oid = normalizeOrderId(o?.id ?? o?.orderId);
+      if (!oid || deletedOrderIds.has(oid)) continue;
+      map.set(oid, {
+        ...(map.get(oid) || {}),
+        ...o,
+        id: oid,
+        orderId: oid
+      });
+    }
+
+    serverActiveOrders = Array.from(map.values());
+    saveActiveOrders();
+    fs.writeFileSync(markerFile, new Date().toISOString(), 'utf8');
+    console.log(`♻️ تم الاسترجاع لمرة واحدة. إجمالي الطلبات: ${serverActiveOrders.length}`);
+  } catch (e) {
+    console.error('⚠️ فشل الاسترجاع التلقائي للطلبات:', e.message);
+  }
+};
+recoverMissingActiveOrdersOnce();
+
 // ==================== 🔔 إرسال إشعار جهوزية موحد ==================== //
 
 const notifyOrderReady = (orderData) => {
