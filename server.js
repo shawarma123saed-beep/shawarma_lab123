@@ -689,6 +689,27 @@ const recoverMissingActiveOrdersOnce = () => {
 };
 recoverMissingActiveOrdersOnce();
 
+// ==================== 📦 دمج مؤقت غير مفلتر لإظهار كافة الطلبات غير المحذوفة ==================== //
+const buildCombinedOrdersSnapshot = () => {
+  const invoices = readJsonFile(invoicesFile);
+  const rawKitchen = readJsonFile(kitchenOrdersFile);
+  const rawActive = readJsonFile(activeOrdersFile);
+  const map = new Map();
+
+  for (const o of [...invoices, ...rawKitchen, ...kitchenOrders, ...rawActive, ...serverActiveOrders]) {
+    const oid = normalizeOrderId(o?.id ?? o?.orderId);
+    if (!oid || deletedOrderIds.has(oid)) continue;
+    map.set(oid, {
+      ...(map.get(oid) || {}),
+      ...o,
+      id: oid,
+      orderId: oid
+    });
+  }
+
+  return Array.from(map.values());
+};
+
 // ==================== 🔔 إرسال إشعار جهوزية موحد ==================== //
 
 const notifyOrderReady = (orderData) => {
@@ -903,6 +924,30 @@ const upsertMenuItem = (itemData) => {
 
 // ==================== 🛠️ REST API ==================== //
 
+// تشخيص سريع للأعداد والملفات الموجودة
+app.get('/api/debug-orders-count', (req, res) => {
+  try {
+    const files = fs.readdirSync(dataDir).filter((f) => f.endsWith('.json'));
+    const summary = {};
+    for (const f of files) {
+      const arr = readJsonFile(path.join(dataDir, f));
+      summary[f] = Array.isArray(arr) ? arr.length : 0;
+    }
+    const combinedCount = buildCombinedOrdersSnapshot().length;
+    res.json({
+      dataDir,
+      serverActiveOrdersCount: serverActiveOrders.length,
+      kitchenOrdersCount: kitchenOrders.length,
+      combinedUnfilteredOrdersCount: combinedCount,
+      deletedOrderIdsCount: deletedOrderIds.size,
+      lastRegisterCloseTimestamp,
+      files: summary
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.get('/api/menu', (req, res) => {
   try {
     res.json(getMenuData());
@@ -1074,16 +1119,18 @@ io.on('connection', (socket) => {
   // ==================== 📦 طلبات الكاشير ==================== //
 
   socket.on('get_active_orders', () => {
-    socket.emit('initial_orders', serverActiveOrders);
+    const combinedOrders = buildCombinedOrdersSnapshot();
+    socket.emit('initial_orders', combinedOrders);
 
     console.log(
-      `📦 تم إرسال ${serverActiveOrders.length} طلب نشط للكاشير من التخزين الدائم`
+      `📦 تم إرسال ${combinedOrders.length} طلب مدمج غير مفلتر للكاشير (النشط: ${serverActiveOrders.length})`
     );
   });
 
   socket.on('get_today_orders', () => {
-    socket.emit('initial_orders', serverActiveOrders);
-    console.log(`📦 تم إرسال سجل طلبات اليوم بالكامل للكاشير (${serverActiveOrders.length} طلب).`);
+    const combinedOrders = buildCombinedOrdersSnapshot();
+    socket.emit('initial_orders', combinedOrders);
+    console.log(`📦 تم إرسال سجل طلبات اليوم المدمج للكاشير (${combinedOrders.length} طلب).`);
   });
 
   socket.on('get_driver_orders', () => {
@@ -1096,7 +1143,7 @@ io.on('connection', (socket) => {
 
   socket.on('clear_server_active_orders', () => {
     console.log('🛡️ تم منع تفريغ طلبات الكاشير - الطلبات محمية ولا تُحذف إلا عند إغلاق الصندوق وإرسال التقرير اليومي');
-    socket.emit('initial_orders', serverActiveOrders);
+    socket.emit('initial_orders', buildCombinedOrdersSnapshot());
   });
 
   // ==================== 🍳 طلبات المطبخ ==================== //
